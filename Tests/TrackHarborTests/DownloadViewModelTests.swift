@@ -64,6 +64,10 @@ struct DownloadViewModelTests {
         #expect(model.testIsValidURL == false)
     }
 
+    @Test func folderOrganizationIsEnabledByDefault() {
+        #expect(DownloadViewModel().usePlaylistSubdirectory)
+    }
+
     @Test func consumeParsesProgressAndDownloadingState() async {
         let model = DownloadViewModel()
 
@@ -364,6 +368,7 @@ struct DownloadViewModelTests {
             RuntimeTools(spotdl: scriptURL.path, deno: "", ffmpeg: "/usr/bin/true", searchPaths: [])
         })
         model.spotifyURL = "https://open.spotify.com/playlist/example"
+        model.usePlaylistSubdirectory = false
         model.outputDirectory = root.appendingPathComponent("output").path
         model.startDownload()
         while model.isRunning {
@@ -392,6 +397,7 @@ struct DownloadViewModelTests {
             RuntimeTools(spotdl: scriptURL.path, deno: "", ffmpeg: "/usr/bin/true", searchPaths: [])
         })
         model.spotifyURL = "https://open.spotify.com/playlist/example"
+        model.usePlaylistSubdirectory = false
         model.outputDirectory = root.appendingPathComponent("output").path
         model.startDownload()
         while model.isRunning {

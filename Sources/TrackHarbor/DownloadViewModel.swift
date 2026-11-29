@@ -72,7 +72,7 @@ struct ExtractedTracks {
 final class DownloadViewModel: ObservableObject {
     @Published var spotifyURL = ""
     @Published var outputDirectory = "~/Music/TrackHarbor"
-    @Published var usePlaylistSubdirectory = false
+    @Published var usePlaylistSubdirectory = true
     @Published private(set) var progress = 0.0
     @Published private(set) var progressMessage = "Ready to download."
     @Published private(set) var statusTitle = "Ready"
