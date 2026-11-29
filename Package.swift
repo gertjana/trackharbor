@@ -7,9 +7,13 @@ let package = Package(
     products: [
         .executable(name: "TrackHarbor", targets: ["TrackHarbor"])
     ],
+    dependencies: [
+        .package(url: "https://github.com/migueldeicaza/SwiftTerm.git", exact: "1.2.5")
+    ],
     targets: [
         .executableTarget(
             name: "TrackHarbor",
+            dependencies: ["SwiftTerm"],
             path: "Sources/TrackHarbor"
         ),
         .testTarget(

@@ -71,6 +71,9 @@ creates the `.icns` app icon, signs the app ad hoc, and outputs:
 TrackHarbor.app
 ```
 
+The app includes [SwiftTerm](https://github.com/migueldeicaza/SwiftTerm) for
+the spotDL terminal display. Its MIT license is included in the app bundle.
+
 The build currently emits linker warnings on some Command Line Tools
 installations because Apple does not ship every Intel Swift compatibility
 library there. The Intel slice is still produced and verified.

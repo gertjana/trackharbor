@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import SwiftTerm
 
 struct ContentView: View {
     @ObservedObject var model: DownloadViewModel
@@ -9,7 +10,7 @@ struct ContentView: View {
             header
             form
             statusCard
-            trackList
+            terminal
             Spacer(minLength: 0)
             footer
         }
@@ -113,8 +114,6 @@ struct ContentView: View {
             }
 
             if model.isRunning || model.progress > 0 {
-                ProgressView(value: model.progress)
-                    .tint(.accentColor)
                 Text(model.progressMessage)
                     .font(.callout)
                     .foregroundStyle(.secondary)
@@ -127,6 +126,7 @@ struct ContentView: View {
                     .foregroundStyle(.red)
                     .textSelection(.enabled)
             }
+
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(20)
@@ -139,73 +139,18 @@ struct ContentView: View {
             .foregroundStyle(.secondary)
     }
 
-    private var trackList: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Text("Songs")
-                .font(.headline)
-                .padding(.bottom, 8)
-            HStack {
-                Text("TRACK")
-                Spacer()
-                Text("STATUS")
-                    .frame(width: 120, alignment: .leading)
-                Text("DETAILS")
-                    .frame(width: 240, alignment: .leading)
-            }
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 8)
-            .padding(.bottom, 4)
-            ScrollView {
-                if model.tracks.isEmpty {
-                    Text("Playlist songs will appear here.")
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, minHeight: 80, alignment: .topLeading)
-                        .padding(8)
-                } else {
-                    LazyVStack(spacing: 0) {
-                        ForEach(model.tracks) { track in
-                            HStack(spacing: 10) {
-                                Image(systemName: track.state.icon)
-                                    .foregroundStyle(color(for: track.state))
-                                    .frame(width: 20)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(track.title)
-                                        .lineLimit(1)
-                                    if !track.detail.isEmpty {
-                                        Text(track.detail)
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
-                                    }
-                                }
-                                Spacer()
-                                Text(track.state.title)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .frame(width: 120, alignment: .leading)
-                                Text(track.detail.isEmpty ? "—" : track.detail)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                                    .frame(width: 240, alignment: .leading)
-                            }
-                            .padding(.vertical, 8)
-                            Divider()
-                        }
-                    }
-                }
-            }
-            .frame(minHeight: 160, maxHeight: .infinity)
+    private var terminal: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("spotDL progress").font(.headline)
+            SpotdlTerminal(view: model.terminalView)
+                .frame(minHeight: 160, maxHeight: .infinity)
         }
     }
+}
 
-    private func color(for state: TrackState) -> Color {
-        switch state {
-        case .succeeded: .green
-        case .unavailable: .orange
-        case .downloadFailed, .conversionFailed: .red
-        case .waiting, .downloading: .secondary
-        }
-    }
+struct SpotdlTerminal: NSViewRepresentable {
+    let view: SwiftTerm.TerminalView
+
+    func makeNSView(context: Context) -> SwiftTerm.TerminalView { view }
+    func updateNSView(_ nsView: SwiftTerm.TerminalView, context: Context) {}
 }

@@ -247,6 +247,160 @@ struct DownloadViewModelTests {
         #expect(extracted.albumTitle == "Album")
     }
 
+    @Test(.timeLimit(.minutes(1))) func commandDrainsLargeOutputWhileRunning() async throws {
+        let output = try await DownloadViewModel().testExecuteCommand(
+            executable: "/bin/dd",
+            arguments: ["if=/dev/zero", "bs=1024", "count=256"],
+            environment: ProcessInfo.processInfo.environment
+        )
+        #expect(output.utf8.count >= 256 * 1024)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func downloadAndRetriesReuseSavedMetadata() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let scriptURL = root.appendingPathComponent("spotdl")
+        let script = #"""
+        #!/bin/sh
+        TEST_LOG="$TEST_ROOT/calls"
+        TEST_MARKER="$TEST_ROOT/marker"
+        if [ "$1" = save ]; then
+          printf 'save\n' >> "$TEST_LOG"
+          printf 'Extracting café\n'
+          printf '%s' '[{"name":"Song","artist":"Artist","album_artist":"Artist","album_name":"Album"}]' > "$4"
+        else
+          [ -t 1 ] && [ -t 2 ] || exit 3
+          printf 'download %s\n' "$2" >> "$TEST_LOG"
+          [ -f "$2" ] || exit 2
+          if [ ! -f "$TEST_MARKER" ]; then
+            touch "$TEST_MARKER"
+            printf 'Failed to download Artist - Song\n'
+            exit 1
+          fi
+          printf 'Saved Artist - Song\n'
+        fi
+        """#.replacingOccurrences(of: "$TEST_ROOT", with: root.path)
+        try script.write(to: scriptURL, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
+        let model = DownloadViewModel(ensureRuntime: {
+            RuntimeTools(spotdl: scriptURL.path, deno: "", ffmpeg: "/usr/bin/true", searchPaths: [])
+        })
+        model.outputDirectory = root.appendingPathComponent("output").path
+        model.spotifyURL = "https://open.spotify.com/album/example"
+        model.usePlaylistSubdirectory = true
+        model.startDownload()
+        while model.isRunning {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        #expect(model.statusTitle == "Download complete")
+        let calls = try String(contentsOf: root.appendingPathComponent("calls"), encoding: .utf8)
+            .split(separator: "\n").map(String.init)
+        #expect(calls.count == 3)
+        #expect(calls.first == "save")
+        let first = try #require(calls.dropFirst().first)
+        let second = try #require(calls.last)
+        #expect(first == second)
+        #expect(first.hasSuffix(".spotdl"))
+        #expect(!FileManager.default.fileExists(atPath: String(first.dropFirst("download ".count))))
+    }
+
+    @Test(.timeLimit(.minutes(1))) func extractionShowsCountBeforeMetadataIsReady() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let scriptURL = root.appendingPathComponent("spotdl")
+        let script = #"""
+        #!/bin/sh
+        if [ "$1" = save ]; then
+          printf '\033[32mFound 123 songs in Example (Playlist)\033[0m\n'
+          sleep 1
+          printf '%s' '[{"name":"Song","artist":"Artist","album_artist":"Artist","album_name":"Album"}]' > "$4"
+        else
+          printf 'Saved Artist - Song\n'
+        fi
+        """#
+        try script.write(to: scriptURL, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
+        let model = DownloadViewModel(ensureRuntime: {
+            RuntimeTools(spotdl: scriptURL.path, deno: "", ffmpeg: "/usr/bin/true", searchPaths: [])
+        })
+        model.spotifyURL = "https://open.spotify.com/album/example"
+        model.usePlaylistSubdirectory = true
+        model.outputDirectory = root.appendingPathComponent("output").path
+        model.startDownload()
+        for _ in 0..<100 where model.isRunning && !model.progressMessage.contains("123 songs") {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(model.isRunning)
+        #expect(model.statusTitle == "Reading album")
+        #expect(model.progressMessage == "Found 123 songs. Extracting song details from Spotify…")
+        #expect(model.tracks.isEmpty)
+        while model.isRunning {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        #expect(model.statusTitle == "Download complete")
+    }
+
+    @Test(.timeLimit(.minutes(1))) func spotdlErrorsTriggerRetriesEvenWithZeroExitStatus() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let scriptURL = root.appendingPathComponent("spotdl")
+        let script = #"""
+        #!/bin/sh
+        if [ "$1" = save ]; then
+          printf '%s' '[{"name":"Song","artist":"Artist"}]' > "$4"
+        else
+          while [ "$#" -gt 0 ]; do
+            if [ "$1" = --save-errors ]; then printf 'Could not download song\n' > "$2"; break; fi
+            shift
+          done
+        fi
+        """#
+        try script.write(to: scriptURL, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
+        let model = DownloadViewModel(ensureRuntime: {
+            RuntimeTools(spotdl: scriptURL.path, deno: "", ffmpeg: "/usr/bin/true", searchPaths: [])
+        })
+        model.spotifyURL = "https://open.spotify.com/playlist/example"
+        model.outputDirectory = root.appendingPathComponent("output").path
+        model.startDownload()
+        while model.isRunning {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        #expect(model.statusTitle == "Download finished with errors")
+        #expect(model.errorMessage?.contains("Could not download song") == true)
+        #expect(model.canRetry)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func playlistStartsDownloadDirectlyInTerminal() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let scriptURL = root.appendingPathComponent("spotdl")
+        let script = #"""
+        #!/bin/sh
+        [ "$1" = download ] || exit 4
+        [ -t 1 ] && [ -t 2 ] || exit 5
+        printf '%s\n' "$2" > "$TEST_ROOT/query"
+        printf 'Total 0/1989 complete\n'
+        """#.replacingOccurrences(of: "$TEST_ROOT", with: root.path)
+        try script.write(to: scriptURL, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
+        let model = DownloadViewModel(ensureRuntime: {
+            RuntimeTools(spotdl: scriptURL.path, deno: "", ffmpeg: "/usr/bin/true", searchPaths: [])
+        })
+        model.spotifyURL = "https://open.spotify.com/playlist/example"
+        model.outputDirectory = root.appendingPathComponent("output").path
+        model.startDownload()
+        while model.isRunning {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        #expect(model.statusTitle == "Download complete")
+        #expect(try String(contentsOf: root.appendingPathComponent("query"), encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines) == model.spotifyURL)
+    }
+
     @Test func lineTrackTitlePrefersQuotedValue() {
         let model = DownloadViewModel()
 

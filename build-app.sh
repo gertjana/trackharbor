@@ -14,6 +14,7 @@ rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 lipo -create "$ARM_BUILD_DIR/TrackHarbor" "$INTEL_BUILD_DIR/TrackHarbor" -output "$APP_DIR/Contents/MacOS/TrackHarbor"
 cp "$ROOT/Info.plist" "$APP_DIR/Contents/Info.plist"
+cp "$ROOT/.build-arm64/checkouts/SwiftTerm/LICENSE" "$APP_DIR/Contents/Resources/SwiftTerm-LICENSE.txt"
 rm -rf "$ICONSET_DIR"
 mkdir -p "$ICONSET_DIR"
 for SIZE in 16 32 128 256 512; do

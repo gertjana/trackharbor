@@ -1,5 +1,7 @@
 import AppKit
 import Foundation
+import SwiftTerm
+import Darwin
 
 enum TrackState {
     case waiting
@@ -78,17 +80,25 @@ final class DownloadViewModel: ObservableObject {
     @Published private(set) var errorMessage: String?
     @Published private(set) var isRunning = false
     @Published private(set) var tracks: [TrackProgress] = []
+    @Published private(set) var hasDownloadErrors = false
 
     private var task: Task<Void, Never>?
     private var process: Process?
     private var currentTrackIndex: Int?
     private var expectedTrackCount: Int?
     private var outputLines: [String] = []
+    let terminalView = TerminalView(frame: .zero)
+    private let ensureRuntime: () async throws -> RuntimeTools
+
+    init(ensureRuntime: @escaping () async throws -> RuntimeTools = { try await RuntimeManager.ensure() }) {
+        self.ensureRuntime = ensureRuntime
+        terminalView.configureNativeColors()
+    }
 
     var canRetry: Bool {
-        !isRunning && tracks.contains {
+        !isRunning && (hasDownloadErrors || tracks.contains {
             $0.state == .unavailable || $0.state == .downloadFailed || $0.state == .conversionFailed
-        }
+        })
     }
 
     deinit {
@@ -123,6 +133,8 @@ final class DownloadViewModel: ObservableObject {
         errorMessage = nil
         currentTrackIndex = nil
         expectedTrackCount = nil
+        hasDownloadErrors = false
+        terminalView.feed(text: "\u{1B}c")
     }
 
     func startDownload() {
@@ -150,6 +162,8 @@ final class DownloadViewModel: ObservableObject {
         tracks = []
         currentTrackIndex = nil
         expectedTrackCount = nil
+        hasDownloadErrors = false
+        terminalView.feed(text: "\u{1B}c")
         task = Task { [weak self] in
             guard let self else { return }
             await self.run(url: spotifyURL.trimmingCharacters(in: .whitespacesAndNewlines), directory: directory)
@@ -163,100 +177,123 @@ final class DownloadViewModel: ObservableObject {
     }
 
     private func run(url: String, directory: String) async {
+        let metadataURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("spotdl-\(UUID().uuidString).spotdl")
+        defer { try? FileManager.default.removeItem(at: metadataURL) }
         do {
             update(title: "Setting up TrackHarbor", icon: "gearshape", message: "Preparing the managed downloader environment…", progress: 0)
-            let tools = try await RuntimeManager.ensure()
-            update(title: "Reading playlist", icon: "music.note.list", message: "Extracting songs from Spotify…", progress: 0)
-            let extracted = try await extractTracks(executable: tools.spotdl, environment: tools.environment, url: url)
-            tracks = extracted.tracks
-            expectedTrackCount = tracks.count
-            guard !tracks.isEmpty else {
-                throw DownloadError.processFailed("No songs were found in this playlist.")
+            let tools = try await ensureRuntime()
+            try Task.checkCancellation()
+            let isAlbum = URL(string: url)?.path.hasPrefix("/album/") == true
+            var extracted: ExtractedTracks?
+            if isAlbum && usePlaylistSubdirectory {
+                update(title: "Reading album", icon: "music.note.list", message: "Reading album details from Spotify…", progress: 0)
+                extracted = try await extractTracks(executable: tools.spotdl, environment: tools.environment, url: url, metadataURL: metadataURL)
+                try Task.checkCancellation()
+                tracks = extracted?.tracks ?? []
+                guard !tracks.isEmpty else {
+                    throw DownloadError.processFailed("No songs were found in this album.")
+                }
             }
             let destination = try await destinationDirectory(baseDirectory: directory, url: url, extracted: extracted)
             try FileManager.default.createDirectory(atPath: destination, withIntermediateDirectories: true)
 
+            var lastError = "spotDL did not complete the download."
             for attempt in 1...3 {
                 if Task.isCancelled { return }
+                terminalView.feed(text: "\r\n--- Download attempt \(attempt) of 3 ---\r\n")
                 update(title: attempt == 1 ? "Downloading playlist" : "Retrying download (\(attempt)/3)", icon: "arrow.down.circle", message: "Attempt \(attempt) of 3", progress: attempt == 1 ? 0 : progress)
                 do {
                     outputLines = []
-                    _ = try await executeSpotdl(executable: tools.spotdl, environment: tools.environment, ffmpeg: tools.ffmpeg, url: url, directory: destination)
-                    if let expectedTrackCount,
-                       tracks.count >= expectedTrackCount,
-                       tracks.contains(where: { $0.state != .succeeded }) {
-                        throw DownloadError.processFailed("spotdl finished before every song was downloaded and converted.")
-                    }
+                    _ = try await executeSpotdl(executable: tools.spotdl, environment: tools.environment, ffmpeg: tools.ffmpeg, query: extracted == nil ? url : metadataURL.path, directory: destination)
                     finish(title: "Download complete", icon: "checkmark.circle.fill", message: "Your music is ready in \(destination)", error: nil)
                     return
                 } catch is CancellationError {
                     return
                 } catch {
+                    lastError = error.localizedDescription
                     if attempt < 3 {
                         resetUnfinishedTracks()
                         update(title: "A song failed", icon: "arrow.clockwise.circle", message: "Retrying automatically…", progress: progress)
                     }
                 }
             }
-            finalizeUnfinishedTracks()
-            finish(title: "Download finished with errors", icon: "exclamationmark.triangle", message: trackSummary, error: trackSummary)
+            hasDownloadErrors = true
+            finish(title: "Download finished with errors", icon: "exclamationmark.triangle", message: "Some songs could not be downloaded.", error: lastError)
         } catch is CancellationError {
             return
         } catch {
+            guard !Task.isCancelled else { return }
             finish(title: "Could not start download", icon: "xmark.circle", message: "Fix the issue below and try again.", error: error.localizedDescription)
         }
     }
 
-    private func executeSpotdl(executable: String, environment: [String: String], ffmpeg: String, url: String, directory: String) async throws -> String {
+    private func executeSpotdl(executable: String, environment: [String: String], ffmpeg: String, query: String, directory: String) async throws -> String {
         let process = Process()
-        let pipe = Pipe()
+        let errorsURL = FileManager.default.temporaryDirectory.appendingPathComponent("spotdl-errors-\(UUID().uuidString).txt")
+        defer { try? FileManager.default.removeItem(at: errorsURL) }
+        var master: Int32 = -1
+        var slave: Int32 = -1
+        let columns = max(40, min(500, terminalView.getTerminal().cols))
+        let rows = max(10, min(500, terminalView.getTerminal().rows))
+        var size = winsize(ws_row: UInt16(rows), ws_col: UInt16(columns), ws_xpixel: 0, ws_ypixel: 0)
+        guard openpty(&master, &slave, nil, nil, &size) == 0 else {
+            throw DownloadError.processFailed("Could not create the spotDL terminal.")
+        }
+        let reader = FileHandle(fileDescriptor: master, closeOnDealloc: true)
+        let writer = FileHandle(fileDescriptor: slave, closeOnDealloc: true)
         process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = ["download", url, "--output", directory, "--format", "mp3", "--bitrate", "320k", "--ffmpeg", ffmpeg, "--overwrite", "skip", "--simple-tui", "--print-errors"]
-        process.standardOutput = pipe
-        process.standardError = pipe
-        process.environment = environment
+        process.arguments = ["download", query, "--output", directory, "--format", "mp3", "--bitrate", "320k", "--ffmpeg", ffmpeg, "--overwrite", "skip", "--print-errors", "--save-errors", errorsURL.path]
+        process.standardOutput = writer
+        process.standardError = writer
+        var terminalEnvironment = environment
+        terminalEnvironment["TERM"] = "xterm-256color"
+        terminalEnvironment["COLUMNS"] = String(columns)
+        terminalEnvironment["LINES"] = String(rows)
+        process.environment = terminalEnvironment
         self.process = process
 
-        let outputTask = Task { [weak self] in
-            var buffer = ""
-            for try await byte in pipe.fileHandleForReading.bytes {
-                if Task.isCancelled { break }
-                if byte == 10 || byte == 13 {
-                    if !buffer.isEmpty {
-                        await self?.consume(line: buffer)
-                        buffer = ""
-                    }
-                } else {
-                    buffer.append(Character(UnicodeScalar(byte)))
-                }
-            }
-            if !buffer.isEmpty {
-                await self?.consume(line: buffer)
-            }
+        do { try process.run() } catch {
+            try? reader.close()
+            try? writer.close()
+            self.process = nil
+            throw error
         }
-        try process.run()
+        try? writer.close()
+        let outputTask = Task.detached { [weak self] in
+            while true {
+                let data = (try? reader.read(upToCount: 8192)) ?? Data()
+                if data.isEmpty { break }
+                await self?.consumeTerminal(data)
+            }
+            try? reader.close()
+        }
         let terminationStatus = await withCheckedContinuation { continuation in
             process.terminationHandler = { process in
                 continuation.resume(returning: process.terminationStatus)
             }
         }
-        _ = try? await outputTask.value
+        await outputTask.value
         self.process = nil
+        try Task.checkCancellation()
         let output = outputLines.joined(separator: "\n")
         guard terminationStatus == 0 else {
             throw DownloadError.processFailed(output.isEmpty ? "spotdl exited with code \(terminationStatus)." : output.suffix(1200).description)
         }
+        if let errors = try? String(contentsOf: errorsURL, encoding: .utf8), !errors.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            throw DownloadError.processFailed(String(errors.suffix(1200)))
+        }
         return output
     }
 
-    private func extractTracks(executable: String, environment: [String: String], url: String) async throws -> ExtractedTracks {
-        let metadataURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("spotdl-\(UUID().uuidString).spotdl")
-        defer { try? FileManager.default.removeItem(at: metadataURL) }
+    private func extractTracks(executable: String, environment: [String: String], url: String, metadataURL: URL) async throws -> ExtractedTracks {
         let output = try await executeCommand(
             executable: executable,
             arguments: ["save", url, "--save-file", metadataURL.path],
-            environment: environment
+            environment: environment,
+            onLine: { [weak self] line in
+                self?.consumeExtraction(line: line)
+            }
         )
         guard let data = try? Data(contentsOf: metadataURL),
               let extracted = ExtractedTracks(data: data) else {
@@ -265,11 +302,11 @@ final class DownloadViewModel: ObservableObject {
         return extracted
     }
 
-    private func destinationDirectory(baseDirectory: String, url: String, extracted: ExtractedTracks) async throws -> String {
+    private func destinationDirectory(baseDirectory: String, url: String, extracted: ExtractedTracks?) async throws -> String {
         guard usePlaylistSubdirectory else { return baseDirectory }
         update(title: "Preparing destination", icon: "folder", message: "Reading the playlist or album title…", progress: 0)
         if URL(string: url)?.path.hasPrefix("/album/") == true {
-            return try albumDirectory(baseDirectory: baseDirectory, artist: extracted.albumArtist, title: extracted.albumTitle)
+            return try albumDirectory(baseDirectory: baseDirectory, artist: extracted?.albumArtist, title: extracted?.albumTitle)
         }
         guard let title = try await spotifyFolderTitle(for: url) else {
             throw DownloadError.processFailed("Spotify did not provide a playlist or album title.")
@@ -320,7 +357,7 @@ final class DownloadViewModel: ObservableObject {
             .description
     }
 
-    private func executeCommand(executable: String, arguments: [String], environment: [String: String]) async throws -> String {
+    private func executeCommand(executable: String, arguments: [String], environment: [String: String], onLine: (@MainActor (String) -> Void)? = nil) async throws -> String {
         let command = Process()
         let pipe = Pipe()
         command.executableURL = URL(fileURLWithPath: executable)
@@ -330,17 +367,54 @@ final class DownloadViewModel: ObservableObject {
         command.standardError = pipe
         process = command
         try command.run()
+        let outputTask = Task.detached {
+            var output = Data()
+            var line = Data()
+            for try await byte in pipe.fileHandleForReading.bytes {
+                output.append(byte)
+                if byte == 10 || byte == 13 {
+                    if !line.isEmpty, let onLine {
+                        let text = String(decoding: line, as: UTF8.self)
+                        await onLine(text)
+                    }
+                    line.removeAll(keepingCapacity: true)
+                } else if onLine != nil {
+                    line.append(byte)
+                }
+            }
+            if !line.isEmpty, let onLine {
+                let text = String(decoding: line, as: UTF8.self)
+                await onLine(text)
+            }
+            return output
+        }
         let status = await withCheckedContinuation { continuation in
             command.terminationHandler = { process in
                 continuation.resume(returning: process.terminationStatus)
             }
         }
         process = nil
-        let output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        let output = String(data: try await outputTask.value, encoding: .utf8) ?? ""
+        try Task.checkCancellation()
         guard status == 0 else {
             throw DownloadError.processFailed(output.isEmpty ? "spotdl exited with code \(status)." : output.suffix(1200).description)
         }
         return output
+    }
+
+    private func consumeExtraction(line: String) {
+        guard isRunning, statusTitle == "Reading album" else { return }
+        let text = line.replacingOccurrences(of: #"\x1B\[[0-9;]*[A-Za-z]"#, with: "", options: .regularExpression)
+        let display = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !display.isEmpty { terminalView.feed(text: display + "\r\n") }
+        guard let range = text.range(of: #"Found\s+\d+\s+songs?\s+in\s+"#, options: [.regularExpression, .caseInsensitive]) else { return }
+        let count = text[range].split(whereSeparator: { !$0.isNumber }).first.flatMap { Int($0) }
+        guard let count else { return }
+        progressMessage = "Found \(count) songs. Extracting song details from Spotify…"
+    }
+
+    private func consumeTerminal(_ data: Data) {
+        terminalView.feed(byteArray: Array(data)[...])
     }
 
     private func consume(line: String) async {
@@ -492,6 +566,10 @@ extension DownloadViewModel {
     var testIsValidURL: Bool { isValidURL }
     var testExpandedDirectory: String { expandedDirectory }
     var testTrackSummary: String { trackSummary }
+
+    func testExecuteCommand(executable: String, arguments: [String], environment: [String: String]) async throws -> String {
+        try await executeCommand(executable: executable, arguments: arguments, environment: environment)
+    }
 
     func testConsume(line: String) async {
         await consume(line: line)
