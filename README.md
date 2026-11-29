@@ -111,5 +111,12 @@ TrackHarbor is an independent wrapper and is not affiliated with Spotify,
 YouTube, spotDL, or FFmpeg. It uses those projects as external components.
 See [LICENSE](LICENSE) for the TrackHarbor license.
 
+[spotDL](https://github.com/spotDL/spotify-downloader) is developed by the
+spotDL Developers and distributed under the
+[MIT License](https://github.com/spotDL/spotify-downloader/blob/master/LICENSE).
+TrackHarbor installs spotDL separately on first launch; spotDL and its
+dependencies retain their own licenses. Python, FFmpeg, and Deno are also
+downloaded separately and have their own licenses.
+
 Use the app only for content you are authorized to download, and follow the
 terms of the services and content providers involved.
