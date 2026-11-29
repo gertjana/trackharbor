@@ -7,6 +7,10 @@ It provides a friendly SwiftUI interface around
 [spotDL](https://github.com/spotDL/spotify-downloader), which finds the audio
 on YouTube Music and uses FFmpeg to convert and tag the files.
 
+## Why I build this
+
+It was easier then explaining to my significant other how to run a python program. 
+
 ## How it works
 
 1. TrackHarbor validates the Spotify URL.
