@@ -40,16 +40,25 @@ jobs:
         run: |
           lipo TrackHarbor.app/Contents/MacOS/TrackHarbor -verify_arch arm64
           lipo TrackHarbor.app/Contents/MacOS/TrackHarbor -verify_arch x86_64
-          codesign --verify --deep --strict --verbose=2 TrackHarbor.app
+          if codesign -dv TrackHarbor.app 2>codesign-status.txt; then
+            echo "Expected an unsigned app" >&2
+            exit 1
+          fi
+          if ! grep -q "code object is not signed at all" codesign-status.txt; then
+            cat codesign-status.txt >&2
+            exit 1
+          fi
 
-      - name: Archive app bundle
-        run: ditto -c -k --sequesterRsrc --keepParent TrackHarbor.app TrackHarbor.zip
+      - name: Create and verify disk image
+        run: |
+          ./build-dmg.sh
+          hdiutil verify TrackHarbor.dmg
 
       - name: Upload app
         uses: actions/upload-artifact@v4
         with:
           name: TrackHarbor-macOS
-          path: TrackHarbor.zip
+          path: TrackHarbor.dmg
           if-no-files-found: error
 
   release:
@@ -70,5 +79,5 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          gh release create "$RELEASE_TAG" TrackHarbor.zip \
+          gh release create "$RELEASE_TAG" TrackHarbor.dmg \
             --verify-tag --title "TrackHarbor ${RELEASE_TAG#v}" --generate-notes

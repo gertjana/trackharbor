@@ -45,14 +45,14 @@ dependencies.
 
 ## Installation
 
-Download or build `TrackHarbor.app`, then drag it to the Applications folder.
-For a locally built app:
+Download `TrackHarbor.dmg` from the latest GitHub release, open it, and drag
+`TrackHarbor.app` to the Applications folder. For a locally built app:
 
 ```sh
 open TrackHarbor.app
 ```
 
-This repository currently produces an ad-hoc signed app. macOS may show a
+The app is unsigned. macOS may show a
 Gatekeeper warning the first time. Open the app from Finder using
 **Control-click → Open**.
 
@@ -74,10 +74,16 @@ Build the universal app:
 ```
 
 The script builds both `arm64` and `x86_64` slices, combines them with `lipo`,
-creates the `.icns` app icon, signs the app ad hoc, and outputs:
+creates the `.icns` app icon, and outputs an unsigned app:
 
 ```text
 TrackHarbor.app
+```
+
+To package it in a disk image with an Applications shortcut, run:
+
+```sh
+./build-dmg.sh
 ```
 
 The app includes [SwiftTerm](https://github.com/migueldeicaza/SwiftTerm) for
@@ -113,7 +119,7 @@ git push origin v1.1
 ```
 
 GitHub Actions runs the tests, builds the universal app, and publishes a GitHub
-Release with `TrackHarbor.zip`. The tag must match the app's version. Regular
+Release with `TrackHarbor.dmg`. The tag must match the app's version. Regular
 branch and pull-request builds upload an Actions artifact without publishing a
 release.
 

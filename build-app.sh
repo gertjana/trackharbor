@@ -2,7 +2,7 @@
 set -eu
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-APP_DIR="$ROOT/TrackHarbor.app"
+APP_DIR="${APP_DIR:-$ROOT/TrackHarbor.app}"
 ICON_SOURCE="$ROOT/Assets/AppIcon.png"
 ICONSET_DIR="$ROOT/.build/AppIcon.iconset"
 
@@ -23,6 +23,6 @@ for SIZE in 16 32 128 256 512; do
     sips -z "$DOUBLE" "$DOUBLE" "$ICON_SOURCE" --out "$ICONSET_DIR/icon_${SIZE}x${SIZE}@2x.png" >/dev/null
 done
 iconutil -c icns "$ICONSET_DIR" -o "$APP_DIR/Contents/Resources/TrackHarbor.icns"
-codesign --force --deep --sign - "$APP_DIR"
+codesign --remove-signature "$APP_DIR/Contents/MacOS/TrackHarbor"
 lipo -info "$APP_DIR/Contents/MacOS/TrackHarbor"
 echo "Built $APP_DIR"
