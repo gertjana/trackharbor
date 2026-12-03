@@ -43,7 +43,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ))
         var options: [NSApplication.AboutPanelOptionKey: Any] = [
             .applicationName: "TrackHarbor",
-            .applicationVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.4",
+            .applicationVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.5",
             .credits: credits
         ]
         if let icon = NSApp.applicationIconImage {

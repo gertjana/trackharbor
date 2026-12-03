@@ -52,7 +52,7 @@ Download `TrackHarbor.dmg` from the latest GitHub release, open it, and drag
 open TrackHarbor.app
 ```
 
-The app is unsigned. macOS may show a
+The app is ad-hoc signed without an Apple developer certificate. macOS may show a
 Gatekeeper warning the first time. Open the app from Finder using
 **Control-click → Open**.
 
@@ -74,7 +74,7 @@ Build the universal app:
 ```
 
 The script builds both `arm64` and `x86_64` slices, combines them with `lipo`,
-creates the `.icns` app icon, and outputs an unsigned app:
+creates the `.icns` app icon, signs the app ad hoc, and outputs:
 
 ```text
 TrackHarbor.app

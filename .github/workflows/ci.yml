@@ -40,19 +40,30 @@ jobs:
         run: |
           lipo TrackHarbor.app/Contents/MacOS/TrackHarbor -verify_arch arm64
           lipo TrackHarbor.app/Contents/MacOS/TrackHarbor -verify_arch x86_64
-          if codesign -dv TrackHarbor.app 2>codesign-status.txt; then
-            echo "Expected an unsigned app" >&2
-            exit 1
-          fi
-          if ! grep -q "code object is not signed at all" codesign-status.txt; then
-            cat codesign-status.txt >&2
-            exit 1
-          fi
+          codesign --verify --deep --strict --verbose=2 TrackHarbor.app
 
       - name: Create and verify disk image
         run: |
           ./build-dmg.sh
           hdiutil verify TrackHarbor.dmg
+
+      - name: Smoke test packaged app
+        run: |
+          mkdir -p "$RUNNER_TEMP/trackharbor-mount"
+          hdiutil attach -readonly -nobrowse -mountpoint "$RUNNER_TEMP/trackharbor-mount" TrackHarbor.dmg
+          ditto "$RUNNER_TEMP/trackharbor-mount/TrackHarbor.app" "$RUNNER_TEMP/TrackHarbor.app"
+          hdiutil detach "$RUNNER_TEMP/trackharbor-mount"
+          codesign --verify --deep --strict --verbose=2 "$RUNNER_TEMP/TrackHarbor.app"
+          "$RUNNER_TEMP/TrackHarbor.app/Contents/MacOS/TrackHarbor" &
+          pid=$!
+          sleep 5
+          if ! kill -0 "$pid" 2>/dev/null; then
+            wait "$pid" || true
+            echo "Packaged app failed to stay running" >&2
+            exit 1
+          fi
+          kill "$pid"
+          wait "$pid" || true
 
       - name: Upload app
         uses: actions/upload-artifact@v4
