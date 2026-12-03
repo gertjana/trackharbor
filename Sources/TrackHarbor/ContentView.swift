@@ -15,7 +15,9 @@ struct ContentView: View {
         .padding(32)
         .frame(maxHeight: .infinity, alignment: .top)
         .background(Color(nsColor: .windowBackgroundColor))
-        .onSubmit { model.startDownload() }
+        .onSubmit {
+            if model.canDownload { model.startDownload() }
+        }
         .onChange(of: model.spotifyURL) { _ in
             model.resetForNewURL()
         }
@@ -40,19 +42,64 @@ struct ContentView: View {
     }
 
     private var form: some View {
+        HStack(alignment: .top, spacing: 24) {
+            downloadSteps
+            settings
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(20)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private var downloadSteps: some View {
+        VStack(spacing: 4) {
+            Button {
+                model.pasteSpotifyURL()
+            } label: {
+                stepLabel(number: "1", title: "Paste URL", icon: "doc.on.clipboard")
+            }
+            .buttonStyle(.plain)
+            .disabled(model.isRunning)
+
+            Image(systemName: "arrow.down")
+                .font(.headline)
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+
+            Button {
+                model.startDownload()
+            } label: {
+                stepLabel(number: "2", title: model.isRunning ? "Downloading…" : "Download", icon: "arrow.down.circle.fill")
+                    .opacity(model.canDownload ? 1 : 0.4)
+            }
+            .buttonStyle(.plain)
+            .disabled(!model.canDownload)
+        }
+        .opacity(model.isRunning ? 0.6 : 1)
+    }
+
+    private func stepLabel(number: String, title: String, icon: String) -> some View {
+        VStack(spacing: 8) {
+            Image(systemName: icon)
+                .font(.system(size: 28))
+            Text("\(number). \(title)")
+                .font(.headline)
+                .multilineTextAlignment(.center)
+        }
+        .frame(width: 112, height: 112)
+        .foregroundStyle(.white)
+        .background(SwiftUI.Color.accentColor, in: RoundedRectangle(cornerRadius: 12))
+        .contentShape(RoundedRectangle(cornerRadius: 12))
+    }
+
+    private var settings: some View {
         VStack(alignment: .leading, spacing: 16) {
             VStack(alignment: .leading, spacing: 7) {
                 Text("Spotify playlist or album URL")
                     .font(.headline)
-                HStack {
-                    Button("Paste") {
-                        model.pasteSpotifyURL()
-                    }
+                TextField("https://open.spotify.com/playlist/...", text: $model.spotifyURL)
+                    .textFieldStyle(.roundedBorder)
                     .disabled(model.isRunning)
-                    TextField("https://open.spotify.com/playlist/...", text: $model.spotifyURL)
-                        .textFieldStyle(.roundedBorder)
-                        .disabled(model.isRunning)
-                }
             }
 
             VStack(alignment: .leading, spacing: 7) {
@@ -73,34 +120,22 @@ struct ContentView: View {
             VStack(alignment: .leading, spacing: 7) {
                 Text("Audio providers (searched left to right)")
                     .font(.headline)
-                HStack(spacing: 12) {
-                    ForEach(AudioProvider.allCases) { provider in
-                        Toggle(provider.title, isOn: Binding(
-                            get: { model.selectedAudioProviders.contains(provider) },
-                            set: { selected in
-                                if selected {
-                                    model.selectedAudioProviders.insert(provider)
-                                } else {
-                                    model.selectedAudioProviders.remove(provider)
-                                }
-                            }
-                        ))
-                        .toggleStyle(.checkbox)
+                VStack(alignment: .leading, spacing: 7) {
+                    HStack(spacing: 12) {
+                        ForEach(Array(AudioProvider.allCases.prefix(3))) { provider in
+                            providerToggle(provider)
+                        }
+                    }
+                    HStack(spacing: 12) {
+                        ForEach(Array(AudioProvider.allCases.dropFirst(3))) { provider in
+                            providerToggle(provider)
+                        }
                     }
                 }
                 .disabled(model.isRunning)
             }
 
             HStack {
-                Button {
-                    model.startDownload()
-                } label: {
-                    Label(model.isRunning ? "Downloading…" : "Download music", systemImage: model.isRunning ? "arrow.down.circle" : "arrow.down.circle.fill")
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
-                .disabled(model.isRunning)
-
                 if model.canRetry {
                     Button {
                         model.startDownload()
@@ -116,8 +151,20 @@ struct ContentView: View {
                 }
             }
         }
-        .padding(20)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private func providerToggle(_ provider: AudioProvider) -> some View {
+        Toggle(provider.title, isOn: Binding(
+            get: { model.selectedAudioProviders.contains(provider) },
+            set: { selected in
+                if selected {
+                    model.selectedAudioProviders.insert(provider)
+                } else {
+                    model.selectedAudioProviders.remove(provider)
+                }
+            }
+        ))
+        .toggleStyle(.checkbox)
     }
 
     private var footer: some View {
@@ -128,7 +175,7 @@ struct ContentView: View {
 
     private var terminal: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("spotDL progress").font(.headline)
+            Text("Setup and download progress").font(.headline)
             if let error = model.errorMessage {
                 Text(error)
                     .font(.callout)
@@ -138,7 +185,7 @@ struct ContentView: View {
             SpotdlTerminal(view: model.terminalView)
                 .frame(minHeight: 180, maxHeight: .infinity)
         }
-        .frame(maxHeight: .infinity)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 }
 

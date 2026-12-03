@@ -4,6 +4,29 @@ import Testing
 
 @MainActor
 struct DownloadViewModelTests {
+    @Test(.timeLimit(.minutes(1))) func runtimeProgressAppearsInTerminalDuringSetup() async throws {
+        let model = DownloadViewModel(ensureRuntime: { report in
+            report("Checking FFmpeg…")
+            try await Task.sleep(nanoseconds: 300_000_000)
+            report("FFmpeg is already installed.")
+            throw NSError(domain: "test", code: 1)
+        })
+        model.terminalView.getTerminal().resize(cols: 100, rows: 24)
+        model.spotifyURL = "https://open.spotify.com/playlist/example"
+        model.startDownload()
+        try await Task.sleep(nanoseconds: 100_000_000)
+
+        #expect(model.progressMessage == "Checking FFmpeg…")
+        let terminal = model.terminalView.getTerminal()
+        let visibleText = (0..<terminal.rows).compactMap { terminal.getLine(row: $0)?.translateToString() }.joined()
+        #expect(visibleText.contains("Checking FFmpeg"))
+        while model.isRunning {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        let finishedText = (0..<terminal.rows).compactMap { terminal.getLine(row: $0)?.translateToString() }.joined()
+        #expect(finishedText.contains("FFmpeg is already installed."))
+    }
+
     @Test func audioProvidersDefaultToYouTubeMusic() {
         #expect(DownloadViewModel().selectedAudioProviders == [.youtubeMusic])
     }
@@ -292,14 +315,18 @@ struct DownloadViewModelTests {
             RuntimeTools(spotdl: scriptURL.path, deno: "", ffmpeg: "/usr/bin/true", searchPaths: [])
         })
         model.outputDirectory = root.appendingPathComponent("output").path
+        #expect(!model.canDownload)
         model.spotifyURL = "https://open.spotify.com/album/example"
+        #expect(model.canDownload)
         model.usePlaylistSubdirectory = true
         model.startDownload()
+        #expect(!model.canDownload)
         while model.isRunning {
             try await Task.sleep(nanoseconds: 20_000_000)
         }
         #expect(model.statusTitle == "Download finished with errors")
         #expect(model.canRetry)
+        #expect(model.canDownload)
         let firstCalls = try String(contentsOf: root.appendingPathComponent("calls"), encoding: .utf8)
             .split(separator: "\n").map(String.init)
         #expect(firstCalls.count == 2)
@@ -313,6 +340,11 @@ struct DownloadViewModelTests {
             try await Task.sleep(nanoseconds: 20_000_000)
         }
         #expect(model.statusTitle == "Download complete")
+        #expect(!model.canDownload)
+        model.spotifyURL = "https://open.spotify.com/album/another"
+        #expect(model.canDownload)
+        model.spotifyURL = "https://open.spotify.com/album/example"
+        #expect(!model.canDownload)
         let calls = try String(contentsOf: root.appendingPathComponent("calls"), encoding: .utf8)
             .split(separator: "\n").map(String.init)
         #expect(calls.count == 4)

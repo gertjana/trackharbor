@@ -102,6 +102,7 @@ final class DownloadViewModel: NSObject, ObservableObject, @preconcurrency Termi
     @Published private(set) var isRunning = false
     @Published private(set) var tracks: [TrackProgress] = []
     @Published private(set) var hasDownloadErrors = false
+    @Published private var completedURL: String?
 
     private var task: Task<Void, Never>?
     private var process: Process?
@@ -110,13 +111,19 @@ final class DownloadViewModel: NSObject, ObservableObject, @preconcurrency Termi
     private var expectedTrackCount: Int?
     private var outputLines: [String] = []
     let terminalView = TerminalView(frame: .zero)
-    private let ensureRuntime: () async throws -> RuntimeTools
+    private let ensureRuntime: (@escaping @MainActor (String) -> Void) async throws -> RuntimeTools
 
-    init(ensureRuntime: @escaping () async throws -> RuntimeTools = { try await RuntimeManager.ensure() }) {
+    init(ensureRuntime: @escaping (@escaping @MainActor (String) -> Void) async throws -> RuntimeTools = { progress in
+        try await RuntimeManager.ensure(onProgress: progress)
+    }) {
         self.ensureRuntime = ensureRuntime
         super.init()
         terminalView.terminalDelegate = self
         terminalView.configureNativeColors()
+    }
+
+    convenience init(ensureRuntime: @escaping () async throws -> RuntimeTools) {
+        self.init(ensureRuntime: { _ in try await ensureRuntime() })
     }
 
     func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {
@@ -136,6 +143,11 @@ final class DownloadViewModel: NSObject, ObservableObject, @preconcurrency Termi
         !isRunning && (hasDownloadErrors || tracks.contains {
             $0.state == .unavailable || $0.state == .downloadFailed || $0.state == .conversionFailed
         })
+    }
+
+    var canDownload: Bool {
+        let url = spotifyURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !isRunning && !url.isEmpty && url != completedURL
     }
 
     deinit {
@@ -226,7 +238,11 @@ final class DownloadViewModel: NSObject, ObservableObject, @preconcurrency Termi
         defer { try? FileManager.default.removeItem(at: metadataURL) }
         do {
             update(title: "Setting up TrackHarbor", icon: "gearshape", message: "Preparing the managed downloader environment…", progress: 0)
-            let tools = try await ensureRuntime()
+            let tools = try await ensureRuntime { [weak self] message in
+                guard let self, self.isRunning, !Task.isCancelled else { return }
+                self.progressMessage = message
+                self.terminalView.feed(text: message + "\r\n")
+            }
             try Task.checkCancellation()
             let isAlbum = URL(string: url)?.path.hasPrefix("/album/") == true
             var extracted: ExtractedTracks?
@@ -247,6 +263,7 @@ final class DownloadViewModel: NSObject, ObservableObject, @preconcurrency Termi
             do {
                 outputLines = []
                 _ = try await executeSpotdl(executable: tools.spotdl, environment: tools.environment, ffmpeg: tools.ffmpeg, query: extracted == nil ? url : metadataURL.path, directory: destination, audioProviders: audioProviders)
+                completedURL = url
                 finish(title: "Download complete", icon: "checkmark.circle.fill", message: "Your music is ready in \(destination)", error: nil)
             } catch is CancellationError {
                 return

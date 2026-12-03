@@ -25,20 +25,33 @@ enum RuntimeManager {
         "cpython-3.13.18+20261124-x86_64-apple-darwin-install_only.tar.gz": "0c3b06cbceff2c45077eb81718e604893401365a394f16a7ac380e92ce150e41"
     ]
 
-    static func ensure() async throws -> RuntimeTools {
+    static func ensure(
+        in directory: URL = runtimeDirectory,
+        onProgress: @escaping @MainActor (String) -> Void = { _ in }
+    ) async throws -> RuntimeTools {
+        let runtimeDirectory = directory
         try FileManager.default.createDirectory(at: runtimeDirectory, withIntermediateDirectories: true)
 
-        let python = try await ensurePython()
+        await onProgress("Checking Python…")
+        let python = try await ensurePython(in: runtimeDirectory, onProgress: onProgress)
+        try Task.checkCancellation()
         let venv = runtimeDirectory.appendingPathComponent("venv", isDirectory: true)
         let venvPython = venv.appendingPathComponent("bin/python").path
         let spotdl = venv.appendingPathComponent("bin/spotdl").path
 
+        await onProgress("Checking spotDL…")
         if !isRegularExecutableFile(atPath: spotdl) {
+            await onProgress("spotDL not found. Creating Python environment and installing spotDL…")
             try await run(python, arguments: ["-m", "venv", venv.path])
+            try Task.checkCancellation()
             try await run(venvPython, arguments: ["-m", "pip", "install", "--disable-pip-version-check", "--quiet", "spotdl==4.6.0"])
-        }
-        guard isRegularExecutableFile(atPath: spotdl) else {
-            throw RuntimeError.setupFailed("spotdl could not be installed in the managed environment.")
+            try Task.checkCancellation()
+            guard isRegularExecutableFile(atPath: spotdl) else {
+                throw RuntimeError.setupFailed("spotdl could not be installed in the managed environment.")
+            }
+            await onProgress("spotDL installed.")
+        } else {
+            await onProgress("spotDL is already installed.")
         }
 
         let managedEnvironment = [
@@ -47,19 +60,31 @@ enum RuntimeManager {
         ]
         let spotdlDirectory = runtimeDirectory.appendingPathComponent(".spotdl", isDirectory: true)
         let localFFmpeg = spotdlDirectory.appendingPathComponent("ffmpeg").path
+        await onProgress("Checking FFmpeg…")
         if !isRegularExecutableFile(atPath: localFFmpeg) {
+            await onProgress("FFmpeg not found. Downloading and installing FFmpeg…")
             try await run(spotdl, arguments: ["--download-ffmpeg"], environment: managedEnvironment)
-        }
-        guard isRegularExecutableFile(atPath: localFFmpeg) else {
-            throw RuntimeError.setupFailed("FFmpeg could not be installed in the managed environment.")
+            try Task.checkCancellation()
+            guard isRegularExecutableFile(atPath: localFFmpeg) else {
+                throw RuntimeError.setupFailed("FFmpeg could not be installed in the managed environment.")
+            }
+            await onProgress("FFmpeg installed.")
+        } else {
+            await onProgress("FFmpeg is already installed.")
         }
 
         let deno = spotdlDirectory.appendingPathComponent("deno").path
+        await onProgress("Checking Deno…")
         if !isRegularExecutableFile(atPath: deno) {
+            await onProgress("Deno not found. Downloading and installing Deno…")
             try await run(spotdl, arguments: ["--download-deno"], environment: managedEnvironment)
-        }
-        guard isRegularExecutableFile(atPath: deno) else {
-            throw RuntimeError.setupFailed("Deno could not be installed in the managed environment.")
+            try Task.checkCancellation()
+            guard isRegularExecutableFile(atPath: deno) else {
+                throw RuntimeError.setupFailed("Deno could not be installed in the managed environment.")
+            }
+            await onProgress("Deno installed.")
+        } else {
+            await onProgress("Deno is already installed.")
         }
 
         return RuntimeTools(
@@ -70,12 +95,14 @@ enum RuntimeManager {
         )
     }
 
-    private static func ensurePython() async throws -> String {
+    private static func ensurePython(in runtimeDirectory: URL, onProgress: @escaping @MainActor (String) -> Void) async throws -> String {
         let pythonDirectory = runtimeDirectory.appendingPathComponent("python", isDirectory: true)
         if let existing = pythonExecutable(in: pythonDirectory) {
+            await onProgress("Python is already installed.")
             return existing
         }
 
+        await onProgress("Python not found. Looking up the portable Python release…")
         let architecture = currentArchitecture
         let releaseTag = "20261124"
         let requestURL = URL(string: "https://api.github.com/repos/astral-sh/python-build-standalone/releases/tags/\(releaseTag)")!
@@ -106,10 +133,12 @@ enum RuntimeManager {
         }
 
         let archive = runtimeDirectory.appendingPathComponent("python.tar.gz")
+        await onProgress("Downloading Python…")
         let (archiveData, archiveResponse) = try await URLSession.shared.data(from: archiveURL)
         guard (archiveResponse as? HTTPURLResponse)?.statusCode == 200 else {
             throw RuntimeError.setupFailed("The portable Python runtime could not be downloaded.")
         }
+        await onProgress("Verifying and installing Python…")
         let actualHash = SHA256.hash(data: archiveData).map { String(format: "%02x", $0) }.joined()
         guard actualHash == expectedHash else {
             throw RuntimeError.setupFailed("The portable Python archive failed integrity verification.")
@@ -121,6 +150,7 @@ enum RuntimeManager {
         guard let python = pythonExecutable(in: pythonDirectory) else {
             throw RuntimeError.setupFailed("The portable Python archive did not contain a usable interpreter.")
         }
+        await onProgress("Python installed.")
         return python
     }
 
@@ -199,12 +229,15 @@ enum RuntimeManager {
         process.standardOutput = pipe
         process.standardError = pipe
         try process.run()
+        let outputTask = Task.detached {
+            pipe.fileHandleForReading.readDataToEndOfFile()
+        }
         let status = await withCheckedContinuation { continuation in
             process.terminationHandler = { process in
                 continuation.resume(returning: process.terminationStatus)
             }
         }
-        let output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        let output = String(data: await outputTask.value, encoding: .utf8) ?? ""
         guard status == 0 else {
             throw RuntimeError.setupFailed(output.suffix(1200).description.isEmpty ? "\(executable) failed." : output.suffix(1200).description)
         }
