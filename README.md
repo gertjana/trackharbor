@@ -18,12 +18,17 @@ It was easier then explaining to my significant other how to run a python progra
 3. It displays the complete track list before downloading.
 4. It runs spotDL with the managed FFmpeg binary and streams progress into the
    song table.
-5. Failed jobs are retried automatically. Existing successful files are not
-   downloaded again.
+5. To retry failures, download the same URL again. Existing successful files are
+   skipped.
 
 Enable the folder organization option to save playlists in a folder named after
 the playlist and albums under `Artist/Album/`. With the option off, songs are
 saved directly in the chosen download folder.
+
+Choose one or more audio providers. YouTube Music is selected by default;
+spotDL searches selected providers from left to right when it cannot find a
+match. A download failure after a match does not automatically try the next
+provider.
 
 The app stores its managed runtime outside the app bundle:
 

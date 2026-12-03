@@ -9,9 +9,7 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 24) {
             header
             form
-            statusCard
             terminal
-            Spacer(minLength: 0)
             footer
         }
         .padding(32)
@@ -72,6 +70,27 @@ struct ContentView: View {
             Toggle("Organize into playlist or artist/album folders", isOn: $model.usePlaylistSubdirectory)
                 .disabled(model.isRunning)
 
+            VStack(alignment: .leading, spacing: 7) {
+                Text("Audio providers (searched left to right)")
+                    .font(.headline)
+                HStack(spacing: 12) {
+                    ForEach(AudioProvider.allCases) { provider in
+                        Toggle(provider.title, isOn: Binding(
+                            get: { model.selectedAudioProviders.contains(provider) },
+                            set: { selected in
+                                if selected {
+                                    model.selectedAudioProviders.insert(provider)
+                                } else {
+                                    model.selectedAudioProviders.remove(provider)
+                                }
+                            }
+                        ))
+                        .toggleStyle(.checkbox)
+                    }
+                }
+                .disabled(model.isRunning)
+            }
+
             HStack {
                 Button {
                     model.startDownload()
@@ -101,38 +120,6 @@ struct ContentView: View {
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
     }
 
-    private var statusCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Label(model.statusTitle, systemImage: model.statusIcon)
-                    .font(.headline)
-                Spacer()
-                if model.isRunning {
-                    ProgressView()
-                        .controlSize(.small)
-                }
-            }
-
-            if model.isRunning || model.progress > 0 {
-                Text(model.progressMessage)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-            }
-
-            if let error = model.errorMessage {
-                Text(error)
-                    .font(.callout)
-                    .foregroundStyle(.red)
-                    .textSelection(.enabled)
-            }
-
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(20)
-        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 14))
-    }
-
     private var footer: some View {
         Text("First launch sets up Python, spotdl, Deno, and FFmpeg automatically.")
             .font(.caption)
@@ -142,9 +129,16 @@ struct ContentView: View {
     private var terminal: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("spotDL progress").font(.headline)
+            if let error = model.errorMessage {
+                Text(error)
+                    .font(.callout)
+                    .foregroundStyle(.red)
+                    .textSelection(.enabled)
+            }
             SpotdlTerminal(view: model.terminalView)
-                .frame(minHeight: 160, maxHeight: .infinity)
+                .frame(minHeight: 180, maxHeight: .infinity)
         }
+        .frame(maxHeight: .infinity)
     }
 }
 

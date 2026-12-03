@@ -4,6 +4,21 @@ import Testing
 
 @MainActor
 struct DownloadViewModelTests {
+    @Test func audioProvidersDefaultToYouTubeMusic() {
+        #expect(DownloadViewModel().selectedAudioProviders == [.youtubeMusic])
+    }
+
+    @Test func startDownloadRequiresAnAudioProvider() {
+        let model = DownloadViewModel()
+        model.spotifyURL = "https://open.spotify.com/playlist/example"
+        model.selectedAudioProviders = []
+
+        model.startDownload()
+
+        #expect(!model.isRunning)
+        #expect(model.errorMessage == "Select at least one audio provider.")
+    }
+
     @Test func startDownloadRejectsInvalidURL() {
         let model = DownloadViewModel()
 
@@ -137,21 +152,6 @@ struct DownloadViewModelTests {
         #expect(model.tracks[1].state == .downloading)
     }
 
-    @Test func resetUnfinishedTracksOnlyTouchesDownloading() async {
-        let model = DownloadViewModel()
-
-        await model.testConsume(line: "[3/3] Downloading C")
-        await model.testConsume(line: "Saved C")
-        await model.testConsume(line: "[1/3] Downloading A")
-        model.testResetUnfinishedTracks()
-
-        #expect(model.tracks[0].state == .waiting)
-        #expect(model.tracks[0].detail == "Waiting for retry")
-        #expect(model.tracks[1].state == .waiting)
-        #expect(model.tracks[1].detail.isEmpty)
-        #expect(model.tracks[2].state == .succeeded)
-    }
-
     @Test func finalizeUnfinishedTracksMarksWaitingAndDownloadingFailed() async {
         let model = DownloadViewModel()
 
@@ -260,7 +260,7 @@ struct DownloadViewModelTests {
         #expect(output.utf8.count >= 256 * 1024)
     }
 
-    @Test(.timeLimit(.minutes(1))) func downloadAndRetriesReuseSavedMetadata() async throws {
+    @Test(.timeLimit(.minutes(1))) func failedDownloadRunsOnceAndCanBeRetriedManually() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -277,6 +277,7 @@ struct DownloadViewModelTests {
           [ -t 1 ] && [ -t 2 ] || exit 3
           printf 'download %s\n' "$2" >> "$TEST_LOG"
           [ -f "$2" ] || exit 2
+          case " $* " in *' --overwrite skip '*) ;; *) exit 4 ;; esac
           if [ ! -f "$TEST_MARKER" ]; then
             touch "$TEST_MARKER"
             printf 'Failed to download Artist - Song\n'
@@ -297,16 +298,27 @@ struct DownloadViewModelTests {
         while model.isRunning {
             try await Task.sleep(nanoseconds: 20_000_000)
         }
+        #expect(model.statusTitle == "Download finished with errors")
+        #expect(model.canRetry)
+        let firstCalls = try String(contentsOf: root.appendingPathComponent("calls"), encoding: .utf8)
+            .split(separator: "\n").map(String.init)
+        #expect(firstCalls.count == 2)
+        #expect(firstCalls.first == "save")
+        let first = try #require(firstCalls.last)
+        #expect(first.hasSuffix(".spotdl"))
+        #expect(!FileManager.default.fileExists(atPath: String(first.dropFirst("download ".count))))
+
+        model.startDownload()
+        while model.isRunning {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
         #expect(model.statusTitle == "Download complete")
         let calls = try String(contentsOf: root.appendingPathComponent("calls"), encoding: .utf8)
             .split(separator: "\n").map(String.init)
-        #expect(calls.count == 3)
-        #expect(calls.first == "save")
-        let first = try #require(calls.dropFirst().first)
-        let second = try #require(calls.last)
-        #expect(first == second)
-        #expect(first.hasSuffix(".spotdl"))
-        #expect(!FileManager.default.fileExists(atPath: String(first.dropFirst("download ".count))))
+        #expect(calls.count == 4)
+        #expect(calls[2] == "save")
+        #expect(calls[3].hasPrefix("download "))
+        #expect(calls[3].hasSuffix(".spotdl"))
     }
 
     @Test(.timeLimit(.minutes(1))) func extractionShowsCountBeforeMetadataIsReady() async throws {
@@ -346,13 +358,14 @@ struct DownloadViewModelTests {
         #expect(model.statusTitle == "Download complete")
     }
 
-    @Test(.timeLimit(.minutes(1))) func spotdlErrorsTriggerRetriesEvenWithZeroExitStatus() async throws {
+    @Test(.timeLimit(.minutes(1))) func spotdlErrorsAreReportedWithoutRetryingEvenWithZeroExitStatus() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let scriptURL = root.appendingPathComponent("spotdl")
         let script = #"""
         #!/bin/sh
+        printf 'call\n' >> "$TEST_ROOT/calls"
         if [ "$1" = save ]; then
           printf '%s' '[{"name":"Song","artist":"Artist"}]' > "$4"
         else
@@ -361,7 +374,7 @@ struct DownloadViewModelTests {
             shift
           done
         fi
-        """#
+        """#.replacingOccurrences(of: "$TEST_ROOT", with: root.path)
         try script.write(to: scriptURL, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
         let model = DownloadViewModel(ensureRuntime: {
@@ -377,6 +390,8 @@ struct DownloadViewModelTests {
         #expect(model.statusTitle == "Download finished with errors")
         #expect(model.errorMessage?.contains("Could not download song") == true)
         #expect(model.canRetry)
+        let calls = try String(contentsOf: root.appendingPathComponent("calls"), encoding: .utf8)
+        #expect(calls == "call\n")
     }
 
     @Test(.timeLimit(.minutes(1))) func playlistStartsDownloadDirectlyInTerminal() async throws {
@@ -389,6 +404,7 @@ struct DownloadViewModelTests {
         [ "$1" = download ] || exit 4
         [ -t 1 ] && [ -t 2 ] || exit 5
         printf '%s\n' "$2" > "$TEST_ROOT/query"
+        printf '%s\n' "$@" > "$TEST_ROOT/args"
         printf 'Total 0/1989 complete\n'
         """#.replacingOccurrences(of: "$TEST_ROOT", with: root.path)
         try script.write(to: scriptURL, atomically: true, encoding: .utf8)
@@ -405,6 +421,51 @@ struct DownloadViewModelTests {
         }
         #expect(model.statusTitle == "Download complete")
         #expect(try String(contentsOf: root.appendingPathComponent("query"), encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines) == model.spotifyURL)
+        let arguments = try String(contentsOf: root.appendingPathComponent("args"), encoding: .utf8)
+        #expect(arguments.contains("--audio\nyoutube-music\n--output\n"))
+
+        model.selectedAudioProviders = [.bandcamp, .youtube, .youtubeMusic, .soundcloud, .piped]
+        model.startDownload()
+        while model.isRunning {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        #expect(model.statusTitle == "Download complete")
+        let multipleArguments = try String(contentsOf: root.appendingPathComponent("args"), encoding: .utf8)
+        #expect(multipleArguments.contains("--audio\nyoutube-music\nyoutube\nsoundcloud\nbandcamp\npiped\n--output\n"))
+    }
+
+    @Test(.timeLimit(.minutes(1))) func terminalResizeUpdatesRunningProcessDimensions() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let scriptURL = root.appendingPathComponent("spotdl")
+        let script = #"""
+        #!/bin/sh
+        stty size < /dev/stdout > "$TEST_ROOT/initial"
+        while [ ! -f "$TEST_ROOT/continue" ]; do sleep 0.02; done
+        stty size < /dev/stdout > "$TEST_ROOT/resized"
+        """#.replacingOccurrences(of: "$TEST_ROOT", with: root.path)
+        try script.write(to: scriptURL, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
+        let model = DownloadViewModel(ensureRuntime: {
+            RuntimeTools(spotdl: scriptURL.path, deno: "", ffmpeg: "/usr/bin/true", searchPaths: [])
+        })
+        model.spotifyURL = "https://open.spotify.com/playlist/example"
+        model.usePlaylistSubdirectory = false
+        model.outputDirectory = root.appendingPathComponent("output").path
+        model.startDownload()
+        for _ in 0..<200 where !FileManager.default.fileExists(atPath: root.appendingPathComponent("initial").path) {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(FileManager.default.fileExists(atPath: root.appendingPathComponent("initial").path))
+        model.sizeChanged(source: model.terminalView, newCols: 84, newRows: 18)
+        try Data().write(to: root.appendingPathComponent("continue"))
+        while model.isRunning {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        #expect(model.statusTitle == "Download complete")
+        let resized = try String(contentsOf: root.appendingPathComponent("resized"), encoding: .utf8)
+        #expect(resized.trimmingCharacters(in: .whitespacesAndNewlines) == "18 84")
     }
 
     @Test func lineTrackTitlePrefersQuotedValue() {

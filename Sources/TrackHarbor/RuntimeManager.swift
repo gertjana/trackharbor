@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 struct RuntimeTools {
     let spotdl: String
@@ -19,6 +20,11 @@ enum RuntimeManager {
     fileprivate static let runtimeDirectory = URL(fileURLWithPath: NSHomeDirectory())
         .appendingPathComponent("Library/Application Support/TrackHarbor/runtime", isDirectory: true)
 
+    private static let expectedPythonHashes: [String: String] = [
+        "cpython-3.13.18+20261124-aarch64-apple-darwin-install_only.tar.gz": "ae7030747b3daddea6925f4e270918c5d977f0347fe5d03adae94ce3a630ed74",
+        "cpython-3.13.18+20261124-x86_64-apple-darwin-install_only.tar.gz": "0c3b06cbceff2c45077eb81718e604893401365a394f16a7ac380e92ce150e41"
+    ]
+
     static func ensure() async throws -> RuntimeTools {
         try FileManager.default.createDirectory(at: runtimeDirectory, withIntermediateDirectories: true)
 
@@ -27,11 +33,11 @@ enum RuntimeManager {
         let venvPython = venv.appendingPathComponent("bin/python").path
         let spotdl = venv.appendingPathComponent("bin/spotdl").path
 
-        if !FileManager.default.isExecutableFile(atPath: spotdl) {
+        if !isRegularExecutableFile(atPath: spotdl) {
             try await run(python, arguments: ["-m", "venv", venv.path])
-            try await run(venvPython, arguments: ["-m", "pip", "install", "--disable-pip-version-check", "--quiet", "spotdl"])
+            try await run(venvPython, arguments: ["-m", "pip", "install", "--disable-pip-version-check", "--quiet", "spotdl==4.6.0"])
         }
-        guard FileManager.default.isExecutableFile(atPath: spotdl) else {
+        guard isRegularExecutableFile(atPath: spotdl) else {
             throw RuntimeError.setupFailed("spotdl could not be installed in the managed environment.")
         }
 
@@ -41,18 +47,18 @@ enum RuntimeManager {
         ]
         let spotdlDirectory = runtimeDirectory.appendingPathComponent(".spotdl", isDirectory: true)
         let localFFmpeg = spotdlDirectory.appendingPathComponent("ffmpeg").path
-        if !FileManager.default.isExecutableFile(atPath: localFFmpeg) {
+        if !isRegularExecutableFile(atPath: localFFmpeg) {
             try await run(spotdl, arguments: ["--download-ffmpeg"], environment: managedEnvironment)
         }
-        guard FileManager.default.isExecutableFile(atPath: localFFmpeg) else {
+        guard isRegularExecutableFile(atPath: localFFmpeg) else {
             throw RuntimeError.setupFailed("FFmpeg could not be installed in the managed environment.")
         }
 
         let deno = spotdlDirectory.appendingPathComponent("deno").path
-        if !FileManager.default.isExecutableFile(atPath: deno) {
+        if !isRegularExecutableFile(atPath: deno) {
             try await run(spotdl, arguments: ["--download-deno"], environment: managedEnvironment)
         }
-        guard FileManager.default.isExecutableFile(atPath: deno) else {
+        guard isRegularExecutableFile(atPath: deno) else {
             throw RuntimeError.setupFailed("Deno could not be installed in the managed environment.")
         }
 
@@ -71,7 +77,8 @@ enum RuntimeManager {
         }
 
         let architecture = currentArchitecture
-        let requestURL = URL(string: "https://api.github.com/repos/astral-sh/python-build-standalone/releases/latest")!
+        let releaseTag = "20261124"
+        let requestURL = URL(string: "https://api.github.com/repos/astral-sh/python-build-standalone/releases/tags/\(releaseTag)")!
         var request = URLRequest(url: requestURL)
         request.setValue("TrackHarbor macOS app", forHTTPHeaderField: "User-Agent")
         let (data, response) = try await URLSession.shared.data(for: request)
@@ -91,8 +98,11 @@ enum RuntimeManager {
                   let url = URL(string: downloadURL) else { return nil }
             return (name, url)
         }
-        guard let (_, archiveURL) = candidates.first else {
+        guard let (assetName, archiveURL) = candidates.first else {
             throw RuntimeError.setupFailed("No compatible portable Python build was found for this Mac.")
+        }
+        guard let expectedHash = expectedPythonHashes[assetName] else {
+            throw RuntimeError.setupFailed("The portable Python release is not on the approved list.")
         }
 
         let archive = runtimeDirectory.appendingPathComponent("python.tar.gz")
@@ -100,7 +110,12 @@ enum RuntimeManager {
         guard (archiveResponse as? HTTPURLResponse)?.statusCode == 200 else {
             throw RuntimeError.setupFailed("The portable Python runtime could not be downloaded.")
         }
+        let actualHash = SHA256.hash(data: archiveData).map { String(format: "%02x", $0) }.joined()
+        guard actualHash == expectedHash else {
+            throw RuntimeError.setupFailed("The portable Python archive failed integrity verification.")
+        }
         try archiveData.write(to: archive, options: .atomic)
+        try await validateTarArchive(at: archive.path)
         try await run("/usr/bin/tar", arguments: ["-xzf", archive.path, "-C", runtimeDirectory.path])
         try? FileManager.default.removeItem(at: archive)
         guard let python = pythonExecutable(in: pythonDirectory) else {
@@ -127,6 +142,52 @@ enum RuntimeManager {
         #else
         return "x86_64"
         #endif
+    }
+
+    static func validateTarArchive(at path: String) async throws {
+        let process = Process()
+        let pipe = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+        process.arguments = ["-tzf", path]
+        process.standardOutput = pipe
+        process.standardError = pipe
+        try process.run()
+        let outputTask = Task.detached {
+            pipe.fileHandleForReading.readDataToEndOfFile()
+        }
+        let status = await withCheckedContinuation { continuation in
+            process.terminationHandler = { process in
+                continuation.resume(returning: process.terminationStatus)
+            }
+        }
+        let data = await outputTask.value
+        guard status == 0, let listing = String(data: data, encoding: .utf8) else {
+            throw RuntimeError.setupFailed("The portable Python archive could not be inspected.")
+        }
+        for rawLine in listing.split(separator: "\n") {
+            let entry = String(rawLine)
+            guard !entry.isEmpty else { continue }
+            if entry.hasPrefix("/") {
+                throw RuntimeError.setupFailed("The portable Python archive contains an unsafe path.")
+            }
+            let components = entry.split(separator: "/")
+            if components.contains("..") {
+                throw RuntimeError.setupFailed("The portable Python archive contains an unsafe path.")
+            }
+            if entry.contains("\\") {
+                throw RuntimeError.setupFailed("The portable Python archive contains an unsafe path.")
+            }
+        }
+    }
+
+    private static func isRegularExecutableFile(atPath path: String) -> Bool {
+        guard FileManager.default.isExecutableFile(atPath: path) else { return false }
+        do {
+            let attrs = try FileManager.default.attributesOfItem(atPath: path)
+            return attrs[.type] as? FileAttributeType == .typeRegular
+        } catch {
+            return false
+        }
     }
 
     private static func run(_ executable: String, arguments: [String], environment: [String: String]? = nil) async throws {

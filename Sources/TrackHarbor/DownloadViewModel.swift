@@ -3,6 +3,26 @@ import Foundation
 import SwiftTerm
 import Darwin
 
+enum AudioProvider: String, CaseIterable, Identifiable {
+    case youtubeMusic = "youtube-music"
+    case youtube
+    case soundcloud
+    case bandcamp
+    case piped
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .youtubeMusic: "YouTube Music"
+        case .youtube: "YouTube"
+        case .soundcloud: "SoundCloud"
+        case .bandcamp: "Bandcamp"
+        case .piped: "Piped"
+        }
+    }
+}
+
 enum TrackState {
     case waiting
     case downloading
@@ -69,10 +89,11 @@ struct ExtractedTracks {
 }
 
 @MainActor
-final class DownloadViewModel: ObservableObject {
+final class DownloadViewModel: NSObject, ObservableObject, @preconcurrency TerminalViewDelegate {
     @Published var spotifyURL = ""
     @Published var outputDirectory = "~/Music/TrackHarbor"
     @Published var usePlaylistSubdirectory = true
+    @Published var selectedAudioProviders: Set<AudioProvider> = [.youtubeMusic]
     @Published private(set) var progress = 0.0
     @Published private(set) var progressMessage = "Ready to download."
     @Published private(set) var statusTitle = "Ready"
@@ -84,6 +105,7 @@ final class DownloadViewModel: ObservableObject {
 
     private var task: Task<Void, Never>?
     private var process: Process?
+    private var terminalDescriptor: Int32?
     private var currentTrackIndex: Int?
     private var expectedTrackCount: Int?
     private var outputLines: [String] = []
@@ -92,8 +114,23 @@ final class DownloadViewModel: ObservableObject {
 
     init(ensureRuntime: @escaping () async throws -> RuntimeTools = { try await RuntimeManager.ensure() }) {
         self.ensureRuntime = ensureRuntime
+        super.init()
+        terminalView.terminalDelegate = self
         terminalView.configureNativeColors()
     }
+
+    func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {
+        guard let descriptor = terminalDescriptor, newCols > 0, newRows > 0 else { return }
+        var size = winsize(ws_row: UInt16(clamping: newRows), ws_col: UInt16(clamping: newCols), ws_xpixel: 0, ws_ypixel: 0)
+        _ = ioctl(descriptor, TIOCSWINSZ, &size)
+    }
+
+    func setTerminalTitle(source: TerminalView, title: String) {}
+    func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
+    func send(source: TerminalView, data: ArraySlice<UInt8>) {}
+    func scrolled(source: TerminalView, position: Double) {}
+    func clipboardCopy(source: TerminalView, content: Data) {}
+    func rangeChanged(source: TerminalView, startY: Int, endY: Int) {}
 
     var canRetry: Bool {
         !isRunning && (hasDownloadErrors || tracks.contains {
@@ -153,6 +190,13 @@ final class DownloadViewModel: ObservableObject {
             errorMessage = "The download folder cannot be empty."
             return
         }
+        let audioProviders = AudioProvider.allCases.filter { selectedAudioProviders.contains($0) }
+        guard !audioProviders.isEmpty else {
+            statusTitle = "Choose an audio provider"
+            statusIcon = "exclamationmark.triangle"
+            errorMessage = "Select at least one audio provider."
+            return
+        }
 
         isRunning = true
         statusTitle = "Preparing download"
@@ -166,7 +210,7 @@ final class DownloadViewModel: ObservableObject {
         terminalView.feed(text: "\u{1B}c")
         task = Task { [weak self] in
             guard let self else { return }
-            await self.run(url: spotifyURL.trimmingCharacters(in: .whitespacesAndNewlines), directory: directory)
+            await self.run(url: spotifyURL.trimmingCharacters(in: .whitespacesAndNewlines), directory: directory, audioProviders: audioProviders)
         }
     }
 
@@ -176,7 +220,7 @@ final class DownloadViewModel: ObservableObject {
         finish(title: "Cancelled", icon: "xmark.circle", message: "The download was cancelled.", error: nil)
     }
 
-    private func run(url: String, directory: String) async {
+    private func run(url: String, directory: String, audioProviders: [AudioProvider]) async {
         let metadataURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("spotdl-\(UUID().uuidString).spotdl")
         defer { try? FileManager.default.removeItem(at: metadataURL) }
@@ -198,28 +242,19 @@ final class DownloadViewModel: ObservableObject {
             let destination = try await destinationDirectory(baseDirectory: directory, url: url, extracted: extracted)
             try FileManager.default.createDirectory(atPath: destination, withIntermediateDirectories: true)
 
-            var lastError = "spotDL did not complete the download."
-            for attempt in 1...3 {
-                if Task.isCancelled { return }
-                terminalView.feed(text: "\r\n--- Download attempt \(attempt) of 3 ---\r\n")
-                update(title: attempt == 1 ? "Downloading playlist" : "Retrying download (\(attempt)/3)", icon: "arrow.down.circle", message: "Attempt \(attempt) of 3", progress: attempt == 1 ? 0 : progress)
-                do {
-                    outputLines = []
-                    _ = try await executeSpotdl(executable: tools.spotdl, environment: tools.environment, ffmpeg: tools.ffmpeg, query: extracted == nil ? url : metadataURL.path, directory: destination)
-                    finish(title: "Download complete", icon: "checkmark.circle.fill", message: "Your music is ready in \(destination)", error: nil)
-                    return
-                } catch is CancellationError {
-                    return
-                } catch {
-                    lastError = error.localizedDescription
-                    if attempt < 3 {
-                        resetUnfinishedTracks()
-                        update(title: "A song failed", icon: "arrow.clockwise.circle", message: "Retrying automatically…", progress: progress)
-                    }
-                }
+            try Task.checkCancellation()
+            update(title: "Downloading playlist", icon: "arrow.down.circle", message: "Downloading music…", progress: 0)
+            do {
+                outputLines = []
+                _ = try await executeSpotdl(executable: tools.spotdl, environment: tools.environment, ffmpeg: tools.ffmpeg, query: extracted == nil ? url : metadataURL.path, directory: destination, audioProviders: audioProviders)
+                finish(title: "Download complete", icon: "checkmark.circle.fill", message: "Your music is ready in \(destination)", error: nil)
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                hasDownloadErrors = true
+                finish(title: "Download finished with errors", icon: "exclamationmark.triangle", message: "Some songs could not be downloaded.", error: error.localizedDescription)
             }
-            hasDownloadErrors = true
-            finish(title: "Download finished with errors", icon: "exclamationmark.triangle", message: "Some songs could not be downloaded.", error: lastError)
         } catch is CancellationError {
             return
         } catch {
@@ -228,14 +263,14 @@ final class DownloadViewModel: ObservableObject {
         }
     }
 
-    private func executeSpotdl(executable: String, environment: [String: String], ffmpeg: String, query: String, directory: String) async throws -> String {
+    private func executeSpotdl(executable: String, environment: [String: String], ffmpeg: String, query: String, directory: String, audioProviders: [AudioProvider]) async throws -> String {
         let process = Process()
         let errorsURL = FileManager.default.temporaryDirectory.appendingPathComponent("spotdl-errors-\(UUID().uuidString).txt")
         defer { try? FileManager.default.removeItem(at: errorsURL) }
         var master: Int32 = -1
         var slave: Int32 = -1
-        let columns = max(40, min(500, terminalView.getTerminal().cols))
-        let rows = max(10, min(500, terminalView.getTerminal().rows))
+        let columns = max(1, min(500, terminalView.getTerminal().cols))
+        let rows = max(1, min(500, terminalView.getTerminal().rows))
         var size = winsize(ws_row: UInt16(rows), ws_col: UInt16(columns), ws_xpixel: 0, ws_ypixel: 0)
         guard openpty(&master, &slave, nil, nil, &size) == 0 else {
             throw DownloadError.processFailed("Could not create the spotDL terminal.")
@@ -243,13 +278,14 @@ final class DownloadViewModel: ObservableObject {
         let reader = FileHandle(fileDescriptor: master, closeOnDealloc: true)
         let writer = FileHandle(fileDescriptor: slave, closeOnDealloc: true)
         process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = ["download", query, "--output", directory, "--format", "mp3", "--bitrate", "320k", "--ffmpeg", ffmpeg, "--overwrite", "skip", "--print-errors", "--save-errors", errorsURL.path]
+        process.arguments = ["download", query, "--audio"] + audioProviders.map(\.rawValue)
+            + ["--output", directory, "--format", "mp3", "--bitrate", "320k", "--ffmpeg", ffmpeg, "--overwrite", "skip", "--print-errors", "--save-errors", errorsURL.path]
         process.standardOutput = writer
         process.standardError = writer
         var terminalEnvironment = environment
         terminalEnvironment["TERM"] = "xterm-256color"
-        terminalEnvironment["COLUMNS"] = String(columns)
-        terminalEnvironment["LINES"] = String(rows)
+        terminalEnvironment.removeValue(forKey: "COLUMNS")
+        terminalEnvironment.removeValue(forKey: "LINES")
         process.environment = terminalEnvironment
         self.process = process
 
@@ -259,6 +295,7 @@ final class DownloadViewModel: ObservableObject {
             self.process = nil
             throw error
         }
+        terminalDescriptor = master
         try? writer.close()
         let outputTask = Task.detached { [weak self] in
             while true {
@@ -266,7 +303,6 @@ final class DownloadViewModel: ObservableObject {
                 if data.isEmpty { break }
                 await self?.consumeTerminal(data)
             }
-            try? reader.close()
         }
         let terminationStatus = await withCheckedContinuation { continuation in
             process.terminationHandler = { process in
@@ -274,6 +310,8 @@ final class DownloadViewModel: ObservableObject {
             }
         }
         await outputTask.value
+        terminalDescriptor = nil
+        try? reader.close()
         self.process = nil
         try Task.checkCancellation()
         let output = outputLines.joined(separator: "\n")
@@ -501,13 +539,6 @@ final class DownloadViewModel: ObservableObject {
         return candidate
     }
 
-    private func resetUnfinishedTracks() {
-        for index in tracks.indices where tracks[index].state == .downloading {
-            tracks[index].state = .waiting
-            tracks[index].detail = "Waiting for retry"
-        }
-    }
-
     private func finalizeUnfinishedTracks() {
         for index in tracks.indices where tracks[index].state == .downloading || tracks[index].state == .waiting {
             tracks[index].state = .downloadFailed
@@ -577,10 +608,6 @@ extension DownloadViewModel {
 
     func testSanitizeDirectoryName(_ value: String) -> String {
         sanitizeDirectoryName(value)
-    }
-
-    func testResetUnfinishedTracks() {
-        resetUnfinishedTracks()
     }
 
     func testFinalizeUnfinishedTracks() {
